@@ -17,8 +17,8 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
 Android Studio can create an ignored `local.properties` with `sdk.dir` instead
-of the environment variable. The project compiles with SDK 37 and targets SDK
-36. The minimum runtime is Android 6 / API 23. Java, Kotlin, Compose, and Media3
+of the environment variable. The project compiles with SDK 37.1 and targets SDK
+36. The minimum runtime is Android 7 / API 24. Java, Kotlin, Compose, and Media3
 versions are pinned in the Gradle files.
 
 The debug APK is signed with the local Android debug key. An optimized family
@@ -65,19 +65,16 @@ The script verifies both signatures and copies versioned artifacts into
 directories. Google Play may require the configured upload certificate to
 match the app's existing Play Console setup.
 
-The hosted direct APK and standard App Bundle keep API 23 support for Android
-6+. Google Play automatic protection requires API 24. Build a separate,
-versioned Play App Bundle and verify its signing with:
+Both the hosted direct APK and the App Bundle target API 24 (Android 7+ and
+Fire OS 6+), which also satisfies Google Play automatic protection. To write an
+additional versioned Play bundle copy and verify the API 24 manifest entry, run:
 
 ```bash
 ./release.sh --play-bundle
 ```
 
-The script keeps the API 23 APK and standard App Bundle for direct downloads
-and writes the API 24 bundle as
-`build/distributions/BruTV-android-play-<version>-<code>.aab`. It restores the
-standard API 23 App Bundle in Gradle's output directory after the Play bundle
-passes manifest and signature checks.
+The script verifies `android:minSdkVersion="24"` and writes the copy as
+`build/distributions/BruTV-android-play-<version>-<code>.aab`.
 
 For family testing on Android/Fire OS, Downloader can download an APK from a
 direct HTTPS URL and open the system installer. The APK must first be hosted
