@@ -18,6 +18,7 @@ public struct PlayerView: View {
     @State private var enteredMacFullScreen: Bool = false
     @State private var isScrubbing: Bool = false
     @State private var scrubTime: Double = 0
+    @State private var showBufferingOverlay: Bool = false
 
     public init(isPresented: Binding<Bool> = .constant(true)) {
         self._isPresented = isPresented
@@ -191,8 +192,8 @@ public struct PlayerView: View {
                 }
                 #endif
 
-            // Buffering Indicator
-            if playback.playbackState == .buffering || playback.playbackState == .loading {
+            // Buffering Indicator (show `.loading` immediately; debounce `.buffering` to suppress brief AVPlayer micro-blips)
+            if playback.playbackState == .loading || (playback.playbackState == .buffering && showBufferingOverlay) {
                 VStack(spacing: 12) {
                     ProgressView()
                         .tint(.cyan)
@@ -394,11 +395,25 @@ public struct PlayerView: View {
         .onChange(of: playback.activePlaylist) { _, _ in recomputeGuideChannels() }
         .onChange(of: playback.playbackState) { _, newState in
             if newState == .playing {
+                showBufferingOverlay = false
                 scheduleControlsAutoHide()
-            } else {
+            } else if newState != .buffering {
+                showBufferingOverlay = false
                 controlsTimer?.invalidate()
                 showControls = true
             }
+        }
+        .task(id: playback.playbackState) {
+            guard playback.playbackState == .buffering else {
+                showBufferingOverlay = false
+                return
+            }
+            showBufferingOverlay = false
+            try? await Task.sleep(nanoseconds: 650_000_000)
+            guard !Task.isCancelled, playback.playbackState == .buffering else { return }
+            showBufferingOverlay = true
+            controlsTimer?.invalidate()
+            showControls = true
         }
         .onDisappear {
             controlsTimer?.invalidate()

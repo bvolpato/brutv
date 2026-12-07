@@ -929,8 +929,8 @@ public final class PlaybackManager: ObservableObject {
                 startHoldback = nil
                 softFallback = nil
             case .balanced:
-                targetPrebuffer = 10.0
-                startHoldback = 10.0
+                targetPrebuffer = 9.0
+                startHoldback = 12.0
                 softFallback = 3.5
             case .highStability:
                 targetPrebuffer = 14.0
@@ -992,6 +992,10 @@ public final class PlaybackManager: ObservableObject {
                             guard !Task.isCancelled, self.sessionGeneration == session, self.liveRecorder === recorder else { return }
                             self.liveBuffer = updated
                             lastRecordedEnd = updated.recordedEnd
+                            if let item = self.player.currentItem,
+                               self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+                                self.keepLive(item)
+                            }
                         }
                     }
                     defer { group.cancelAll() }
