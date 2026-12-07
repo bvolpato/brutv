@@ -743,7 +743,8 @@ public final class PlaybackManager: ObservableObject {
                 let policy = LiveTransportFallbackPolicy(
                     preferredFormat: resolved.preferredFormat,
                     hasTSRelay: resolved.hasTSRelay,
-                    liveRewind: true
+                    liveRewind: true,
+                    stallsToFallback: 5
                 )
                 liveFallback = policy
                 switchLiveTransport(to: policy.currentMode, hlsURL: url)
@@ -798,7 +799,8 @@ public final class PlaybackManager: ObservableObject {
             preferredFormat: resolved.preferredFormat,
             hasTSRelay: resolved.hasTSRelay,
             liveRewind: settings.liveRewind,
-            rememberedMode: rememberedMode
+            rememberedMode: rememberedMode,
+            stallsToFallback: settings.liveRewind ? 5 : 3
         )
         liveFallback = policy
         let pauseForRelease = needsConnectionReleasePause
@@ -937,14 +939,31 @@ public final class PlaybackManager: ObservableObject {
                     server.stop()
                     return
                 }
+                let targetPrebuffer: Double
+                switch self.settings.bufferProfile {
+                case .ultraLowLatency: targetPrebuffer = 0
+                case .balanced: targetPrebuffer = 4.0
+                case .highStability: targetPrebuffer = 6.0
+                }
                 try await withThrowingTaskGroup(of: Void.self) { group in
                     group.addTask {
-                        await recorder.captureTransportStream(relayURL)
+                        await recorder.captureTransportStream(
+                            relayURL,
+                            segmentStallTimeout: 18,
+                            reconnectBackoff: 0.5,
+                            maxConsecutiveFailures: 6
+                        )
                     }
                     group.addTask { @MainActor [weak self] in
                         guard let self else { return }
                         // Cold-start Xtream channels behind reverse proxies can need >6s for 1st keyframe+segment.
-                        let initialSnapshot = try await recorder.waitForFirstSegment(timeout: 12)
+                        // Pre-buffer according to BufferProfile when the stream delivers segments quickly, while
+                        // falling back to starting on the first segment if startup exceeds 6s.
+                        let initialSnapshot = try await recorder.waitForInitialBuffer(
+                            minimumDuration: targetPrebuffer,
+                            timeout: 14,
+                            fallbackAfter: targetPrebuffer > 0 ? 6.0 : nil
+                        )
                         guard !Task.isCancelled, self.sessionGeneration == session, self.liveRecorder === recorder else {
                             return
                         }

@@ -666,7 +666,7 @@ struct MPEGTSSegmenter {
 /// Streams one HTTP response as chunks. URLSession times out when no data arrives for
 /// `idleTimeout` seconds, but the response itself can run for hours.
 final class TransportStreamRequest: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    static let maxBufferedChunks = 256
+    static let maxBufferedChunks = 512
 
     private let lock = NSLock()
     private let continuation: AsyncThrowingStream<Data, Error>.Continuation
@@ -711,12 +711,17 @@ final class TransportStreamRequest: NSObject, URLSessionDataDelegate, @unchecked
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = idleTimeout
         configuration.timeoutIntervalForResource = 7 * 24 * 3600
+        #if !canImport(FoundationNetworking)
+        configuration.networkServiceType = .avStreaming
+        configuration.waitsForConnectivity = true
+        #endif
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
         var request = URLRequest(url: url)
         request.setValue("IPTVSmartersPro/1.1.1", forHTTPHeaderField: "User-Agent")
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        request.setValue("keep-alive", forHTTPHeaderField: "Connection")
         let task = session.dataTask(with: request)
         self.session = session
         self.task = task

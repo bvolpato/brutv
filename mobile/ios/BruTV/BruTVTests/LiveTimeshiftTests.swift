@@ -506,6 +506,73 @@ extension LiveTimeshiftTests {
         XCTAssertLessThan(Date().timeIntervalSince(started), 1.0)
         await recorder.stop()
     }
+
+    func testRingReclaimsOldestUnreferencedRetiredSegmentsOnBitrateSpikeInsteadOfFailing() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ring-reclaim-\(UUID().uuidString)")
+        // 100-byte total budget -> 50-byte active window.
+        let ring = try LiveTimeshiftRing(
+            directory: directory,
+            limits: LiveTimeshiftLimits(seconds: 60, bytes: 100, segmentBytes: 50)
+        )
+        defer { ring.stop() }
+        // Fill active window (50 bytes) and advertise leases so segments stay leased until t=62.
+        try ring.append(segment(0, duration: 2), data: Data(repeating: 1, count: 25), target: 2, now: 0)
+        try ring.append(segment(1, duration: 2), data: Data(repeating: 2, count: 25), target: 2, now: 2)
+        _ = try ring.playlist(now: 2)
+        // Push both into retired while leases are still valid (totalBytes reaches 100).
+        try ring.append(segment(2, duration: 2), data: Data(repeating: 3, count: 25), target: 2, now: 4)
+        try ring.append(segment(3, duration: 2), data: Data(repeating: 4, count: 25), target: 2, now: 6)
+        XCTAssertEqual(ring.totalBytes, 100)
+        // A 40-byte bitrate spike arrives at t=8 while retired leases haven't expired yet.
+        // Instead of throwing `.bufferLimit` and aborting playback, unreferenced retired segments are reclaimed.
+        try ring.append(segment(4, duration: 2), data: Data(repeating: 5, count: 40), target: 2, now: 8)
+        XCTAssertLessThanOrEqual(ring.totalBytes, 100)
+        XCTAssertNotNil(ring.file(named: "segment-4.ts"))
+        XCTAssertNil(ring.file(named: "segment-0.ts"))
+    }
+
+    func testRingCapsRetiredLeaseDurationForLongWindows() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ring-lease-cap-\(UUID().uuidString)")
+        let ring = try LiveTimeshiftRing(
+            directory: directory,
+            limits: LiveTimeshiftLimits(seconds: 120, bytes: 100 * 1024, segmentBytes: 1024, segmentCount: 400)
+        )
+        defer { ring.stop() }
+        for seq in 0..<60 {
+            try ring.append(segment(Int64(seq), duration: 2), data: Data(repeating: 1, count: 100), target: 2, now: Double(seq * 2))
+        }
+        // Playlist duration is 120s, but lease horizon is capped at 60s + segmentDuration (62s).
+        _ = try ring.playlist(now: 120)
+        // Retire segment-0 at t=122.
+        try ring.append(segment(60, duration: 2), data: Data(repeating: 1, count: 100), target: 2, now: 122)
+        XCTAssertNotNil(ring.file(named: "segment-0.ts"))
+        // At t=182 (62s after playlist at t=120), segment-0 is reaped instead of waiting 122s.
+        ring.reap(now: 182)
+        XCTAssertNil(ring.file(named: "segment-0.ts"))
+    }
+
+    func testWaitForInitialBufferWaitsForMinimumDurationAndSupportsEarlyFallback() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("wait-prebuf-\(UUID().uuidString)")
+        let source = MovingHLSFixture(head: 5, window: 1, segmentDuration: 2)
+        let recorder = try LiveTimeshiftRecorder(
+            directory: directory,
+            fetch: { try await source.fetch($0, maximumBytes: $1) }
+        )
+        defer { Task { await recorder.stop() } }
+
+        // First capture adds 1 segment (2s), below 4s target -> fallbackAfter should release early with 2s buffered.
+        _ = try await recorder.capture(URL(string: "https://provider.example/live.m3u8")!)
+        let early = try await recorder.waitForInitialBuffer(minimumDuration: 4.0, timeout: 5.0, fallbackAfter: 0.15)
+        XCTAssertEqual(early.duration, 2.0, accuracy: 0.001)
+
+        // Second capture reaches 4s -> returns immediately without waiting.
+        _ = try await recorder.capture(URL(string: "https://provider.example/live.m3u8")!)
+        let started = Date()
+        let full = try await recorder.waitForInitialBuffer(minimumDuration: 4.0, timeout: 5.0, fallbackAfter: 2.0)
+        XCTAssertEqual(full.duration, 4.0, accuracy: 0.001)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.5)
+        await recorder.stop()
+    }
 }
 
 private final class TestableClock: @unchecked Sendable {
