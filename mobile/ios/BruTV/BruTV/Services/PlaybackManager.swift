@@ -744,7 +744,7 @@ public final class PlaybackManager: ObservableObject {
                     preferredFormat: resolved.preferredFormat,
                     hasTSRelay: resolved.hasTSRelay,
                     liveRewind: true,
-                    stallsToFallback: 5
+                    stallsToFallback: 8
                 )
                 liveFallback = policy
                 switchLiveTransport(to: policy.currentMode, hlsURL: url)
@@ -800,7 +800,7 @@ public final class PlaybackManager: ObservableObject {
             hasTSRelay: resolved.hasTSRelay,
             liveRewind: settings.liveRewind,
             rememberedMode: rememberedMode,
-            stallsToFallback: settings.liveRewind ? 5 : 3
+            stallsToFallback: settings.liveRewind ? 8 : 3
         )
         liveFallback = policy
         let pauseForRelease = needsConnectionReleasePause
@@ -922,16 +922,20 @@ public final class PlaybackManager: ObservableObject {
             var activeRecorder: LiveTimeshiftRecorder?
             let targetPrebuffer: Double
             let startHoldback: Double?
+            let softFallback: TimeInterval?
             switch self.settings.bufferProfile {
             case .ultraLowLatency:
                 targetPrebuffer = 0
                 startHoldback = nil
+                softFallback = nil
             case .balanced:
-                targetPrebuffer = 6.0
-                startHoldback = 6.0
-            case .highStability:
                 targetPrebuffer = 10.0
                 startHoldback = 10.0
+                softFallback = 3.5
+            case .highStability:
+                targetPrebuffer = 14.0
+                startHoldback = 14.0
+                softFallback = 6.0
             }
             do {
                 let recorder = try LiveTimeshiftRecorder(limits: limits, preferredStartOffset: startHoldback)
@@ -954,23 +958,25 @@ public final class PlaybackManager: ObservableObject {
                 }
                 try await withThrowingTaskGroup(of: Void.self) { group in
                     group.addTask {
+                        // Many Xtream panels burst 10s chunks on a 10s cadence; keep idle/stall timeouts
+                        // well above 2x that burst interval so healthy TCP sockets are never killed mid-gap.
                         await recorder.captureTransportStream(
                             relayURL,
-                            segmentStallTimeout: 12,
-                            reconnectBackoff: 0.5,
+                            segmentStallTimeout: 28,
+                            reconnectBackoff: 1.0,
                             maxConsecutiveFailures: 6,
-                            open: { TransportStreamRequest.stream($0, idleTimeout: 10) }
+                            open: { TransportStreamRequest.stream($0, idleTimeout: 28) }
                         )
                     }
                     group.addTask { @MainActor [weak self] in
                         guard let self else { return }
                         // Cold-start Xtream channels behind reverse proxies can need >6s for 1st keyframe+segment.
-                        // Pre-buffer according to BufferProfile when the stream delivers segments quickly, while
-                        // falling back to starting on the first segment if startup exceeds the soft deadline.
+                        // Capture the full initial burst when delivered rapidly, while falling back promptly
+                        // to starting on the first segment if the channel streams steadily without an upfront burst.
                         let initialSnapshot = try await recorder.waitForInitialBuffer(
                             minimumDuration: targetPrebuffer,
                             timeout: 16,
-                            fallbackAfter: targetPrebuffer > 0 ? min(10.0, targetPrebuffer + 2.0) : nil
+                            fallbackAfter: softFallback
                         )
                         guard !Task.isCancelled, self.sessionGeneration == session, self.liveRecorder === recorder else {
                             return

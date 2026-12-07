@@ -393,7 +393,7 @@ final class LiveTimeshiftServer: @unchecked Sendable {
             return
         }
         do {
-            guard let chunk = try handle.read(upToCount: min(64 * 1024, remaining)), !chunk.isEmpty else {
+            guard let chunk = try handle.read(upToCount: min(256 * 1024, remaining)), !chunk.isEmpty else {
                 completeResponse(connection, keepAlive: keepAlive, remainder: remainder)
                 return
             }
