@@ -12,15 +12,23 @@ let relayLog = Logger(subsystem: "com.bvolpato.brutv", category: "live-relay")
 struct LiveTimeshiftLimits: Sendable {
     #if os(tvOS)
     static let defaultBytes: Int = 96 * 1024 * 1024
+    static let defaultSeconds: Double = 600
+    static let defaultSegmentCount: Int = 2000
+    #elseif targetEnvironment(macCatalyst) || os(macOS)
+    static let defaultBytes: Int = 2048 * 1024 * 1024
+    static let defaultSeconds: Double = 1800
+    static let defaultSegmentCount: Int = 4000
     #else
-    static let defaultBytes: Int = 256 * 1024 * 1024
+    static let defaultBytes: Int = 512 * 1024 * 1024
+    static let defaultSeconds: Double = 1200
+    static let defaultSegmentCount: Int = 3000
     #endif
 
-    var seconds: Double = 600
+    var seconds: Double = LiveTimeshiftLimits.defaultSeconds
     var bytes: Int = LiveTimeshiftLimits.defaultBytes
     var manifestBytes: Int = 1024 * 1024
     var segmentBytes: Int = 32 * 1024 * 1024
-    var segmentCount: Int = 2000
+    var segmentCount: Int = LiveTimeshiftLimits.defaultSegmentCount
 }
 
 enum LiveTimeshiftError: Error, LocalizedError, Equatable {
@@ -253,6 +261,7 @@ final class LiveTimeshiftRing {
 
     let directory: URL
     let limits: LiveTimeshiftLimits
+    let preferredStartOffset: Double?
     private var entryStorage: [Entry] = []
     private var entryHead: Int = 0
     private var retired: [Entry] = []
@@ -276,9 +285,10 @@ final class LiveTimeshiftRing {
         entryStorage[entryHead...]
     }
 
-    init(directory: URL, limits: LiveTimeshiftLimits = LiveTimeshiftLimits()) throws {
+    init(directory: URL, limits: LiveTimeshiftLimits = LiveTimeshiftLimits(), preferredStartOffset: Double? = nil) throws {
         self.directory = directory
         self.limits = limits
+        self.preferredStartOffset = preferredStartOffset
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 
@@ -361,6 +371,7 @@ final class LiveTimeshiftRing {
         }
         compactEntriesIfNeeded()
         reap(now: now)
+        reclaimRetiredForCapacity(neededBytes: byteCount, neededSlots: 1)
         guard (entryStorage.count - entryHead) + retired.count < limits.segmentCount,
               totalBytes <= limits.bytes - byteCount else {
             throw LiveTimeshiftError.bufferLimit
@@ -414,10 +425,15 @@ final class LiveTimeshiftRing {
         lines.append("#EXT-X-TARGETDURATION:\(Int(ceil(targetDuration)))")
         lines.append("#EXT-X-MEDIA-SEQUENCE:\(first.segment.sequence)")
         lines.append("#EXT-X-DISCONTINUITY-SEQUENCE:\(first.segment.discontinuity)")
+        if let preferredStartOffset, preferredStartOffset > 0, duration > 2 {
+            let clamped = min(preferredStartOffset, max(1.0, duration - 1.0))
+            lines.append(String(format: "#EXT-X-START:TIME-OFFSET=-%.1f,PRECISE=NO", clamped))
+        }
         var discontinuity = first.segment.discontinuity
+        let leaseHorizon = min(duration, 60.0)
         for index in entryHead..<entryStorage.count {
             let entry = entryStorage[index]
-            entryStorage[index].advertisedUntil = max(entry.advertisedUntil, now + duration + entry.segment.duration)
+            entryStorage[index].advertisedUntil = max(entry.advertisedUntil, now + leaseHorizon + entry.segment.duration)
             if entry.segment.discontinuity != discontinuity {
                 lines.append("#EXT-X-DISCONTINUITY")
                 discontinuity = entry.segment.discontinuity
@@ -456,6 +472,26 @@ final class LiveTimeshiftRing {
             try? FileManager.default.removeItem(at: url)
             totalBytes -= entry.bytes
             return true
+        }
+    }
+
+    /// Reclaims the oldest unreferenced retired segments when a bitrate spike or slot pressure
+    /// would otherwise exceed the total budget and abort live recording.
+    private func reclaimRetiredForCapacity(neededBytes: Int, neededSlots: Int) {
+        guard !retired.isEmpty else { return }
+        var index = 0
+        while index < retired.count,
+              totalBytes > limits.bytes - neededBytes ||
+              (entryStorage.count - entryHead) + retired.count + neededSlots > limits.segmentCount {
+            let entry = retired[index]
+            if readerCounts[entry.name] == nil {
+                let url = fileIndex.removeValue(forKey: entry.name) ?? directory.appendingPathComponent(entry.name)
+                try? FileManager.default.removeItem(at: url)
+                totalBytes -= entry.bytes
+                retired.remove(at: index)
+            } else {
+                index += 1
+            }
         }
     }
 
@@ -598,7 +634,11 @@ final class BoundedHLSSession: NSObject, URLSessionDataDelegate, @unchecked Send
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 15
         configuration.timeoutIntervalForResource = 45
-        configuration.httpMaximumConnectionsPerHost = 2
+        configuration.httpMaximumConnectionsPerHost = 4
+        #if !canImport(FoundationNetworking)
+        configuration.networkServiceType = .avStreaming
+        configuration.waitsForConnectivity = true
+        #endif
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         self.session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
@@ -623,6 +663,7 @@ final class BoundedHLSSession: NSObject, URLSessionDataDelegate, @unchecked Send
                 var request = URLRequest(url: url)
                 request.setValue("IPTVSmartersPro/1.1.1", forHTTPHeaderField: "User-Agent")
                 request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+                request.setValue("keep-alive", forHTTPHeaderField: "Connection")
                 let task = session.dataTask(with: request)
                 state.task = task
                 states[task.taskIdentifier] = state
@@ -761,6 +802,7 @@ actor LiveTimeshiftRecorder {
     private var captureNotice: String?
 
     init(limits: LiveTimeshiftLimits = LiveTimeshiftLimits(), directory: URL? = nil,
+         preferredStartOffset: Double? = nil,
          fetch: (@Sendable (URL, Int) async throws -> (Data, URL))? = nil,
          clock: @escaping @Sendable () -> TimeInterval = { Date.timeIntervalSinceReferenceDate }) throws {
         self.limits = limits
@@ -784,7 +826,7 @@ actor LiveTimeshiftRecorder {
             targetDirectory = Self.temporaryRoot.appendingPathComponent(name, isDirectory: true)
         }
         do {
-            self.ring = try LiveTimeshiftRing(directory: targetDirectory, limits: limits)
+            self.ring = try LiveTimeshiftRing(directory: targetDirectory, limits: limits, preferredStartOffset: preferredStartOffset)
         } catch {
             if let registeredDirectoryName {
                 ActiveTimeshiftRegistry.shared.unregister(registeredDirectoryName)
@@ -1000,25 +1042,56 @@ actor LiveTimeshiftRecorder {
     /// Event-driven readiness notification: returns immediately once the first segment is available,
     /// or throws if capture fails, stops, or exceeds `timeout`.
     func waitForFirstSegment(timeout: TimeInterval) async throws -> LiveTimeshiftSnapshot {
+        try await waitForInitialBuffer(minimumDuration: 0, timeout: timeout)
+    }
+
+    /// Waits for `minimumDuration` seconds of live media to accumulate before starting AVPlayer,
+    /// providing a stall-resistant cushion against provider jitter. If `fallbackAfter` elapses and
+    /// at least one segment has already landed, returns early so slow cold-start channels still play.
+    func waitForInitialBuffer(
+        minimumDuration: Double,
+        timeout: TimeInterval,
+        fallbackAfter: TimeInterval? = nil
+    ) async throws -> LiveTimeshiftSnapshot {
         if let failure = relayFailure { throw failure }
         if stopped { throw LiveTimeshiftError.stopped }
+        let targetDuration = max(0, minimumDuration)
         let current = snapshot()
-        if current.duration > 0 { return current }
+        if current.duration > 0, current.duration >= targetDuration { return current }
 
         guard timeout > 0 else { throw LiveTimeshiftError.startupTimeout }
+        let startTime = clock()
+        let softDeadline = fallbackAfter.map { min(timeout, max(0.1, $0)) }
         return try await withThrowingTaskGroup(of: LiveTimeshiftSnapshot.self) { group in
             group.addTask {
                 while !Task.isCancelled {
                     if let failure = await self.transportStreamFailure() { throw failure }
                     if await self.isStopped() { throw LiveTimeshiftError.stopped }
                     let snap = await self.snapshot()
-                    if snap.duration > 0 { return snap }
+                    if snap.duration > 0 {
+                        if snap.duration >= targetDuration { return snap }
+                        if let softDeadline, self.clock() - startTime >= softDeadline { return snap }
+                    }
                     await self.waitForStateChange()
                 }
                 throw CancellationError()
             }
+            if let softDeadline, targetDuration > 0 {
+                group.addTask {
+                    try await Task.sleep(nanoseconds: UInt64(softDeadline * 1_000_000_000))
+                    if let failure = await self.transportStreamFailure() { throw failure }
+                    if await self.isStopped() { throw LiveTimeshiftError.stopped }
+                    let snap = await self.snapshot()
+                    if snap.duration > 0 { return snap }
+                    // No segment arrived yet; wait for the hard timeout task or segment arrival.
+                    try await Task.sleep(nanoseconds: UInt64(max(0.05, timeout - softDeadline) * 1_000_000_000))
+                    throw LiveTimeshiftError.startupTimeout
+                }
+            }
             group.addTask {
                 try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                let snap = await self.snapshot()
+                if snap.duration > 0 { return snap }
                 throw LiveTimeshiftError.startupTimeout
             }
             defer { group.cancelAll() }
@@ -1057,12 +1130,13 @@ actor LiveTimeshiftRecorder {
     }
 
     /// Reads a continuous MPEG-TS response and records it as HLS segments until stopped.
-    /// It reconnects after a dropped response and gives up after 3 failures in a row.
+    /// It reconnects after a dropped response and gives up after `maxConsecutiveFailures` in a row.
     /// `transportStreamFailure()` returns the reason after it gives up.
     func captureTransportStream(
         _ url: URL,
         segmentStallTimeout: TimeInterval = 15,
         reconnectBackoff: TimeInterval = 1.0,
+        maxConsecutiveFailures: Int = 3,
         open: @Sendable (URL) -> AsyncThrowingStream<Data, Error> = { TransportStreamRequest.stream($0) }
     ) async {
         var failures = 0
@@ -1130,7 +1204,7 @@ actor LiveTimeshiftRecorder {
                 if case LiveTimeshiftError.network(let status) = error, status == 403 {
                     maxFailures = 2
                 } else {
-                    maxFailures = 3
+                    maxFailures = max(1, maxConsecutiveFailures)
                 }
                 if failures >= maxFailures {
                     relayFailure = error
@@ -1141,7 +1215,8 @@ actor LiveTimeshiftRecorder {
             // A new response restarts the timeline, so mark a discontinuity.
             relayDiscontinuity += 1
             if reconnectBackoff > 0 {
-                try? await Task.sleep(nanoseconds: UInt64(Double(failures) * reconnectBackoff * 1_000_000_000))
+                let delay = min(4.0, Double(failures) * reconnectBackoff)
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             }
         }
     }

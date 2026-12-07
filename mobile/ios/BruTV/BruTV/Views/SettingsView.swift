@@ -16,9 +16,11 @@ public struct SettingsView: View {
 
     private var liveRewindFooter: String {
         #if os(tvOS)
-        return "Compatible live channels keep a temporary local buffer for pause and rewind. Playback starts when the first recorded segment is available; startup time depends on the provider. The buffer keeps up to 10 minutes within 96 MiB and is deleted when playback closes or changes channels. Unsupported streams use ordinary playback.".localized
+        return "Compatible live channels keep a temporary local buffer for pause and rewind. Playback starts when the initial buffer is ready; startup time depends on the provider. The buffer keeps up to 10 minutes within 96 MiB and is deleted when playback closes or changes channels. Unsupported streams use ordinary playback.".localized
+        #elseif targetEnvironment(macCatalyst) || os(macOS)
+        return "Compatible live channels keep a temporary local buffer for pause and rewind. Playback starts when the initial buffer is ready; startup time depends on the provider. The buffer keeps up to 30 minutes within 2 GiB and is deleted when playback closes or changes channels. Unsupported streams use ordinary playback.".localized
         #else
-        return "Compatible live channels keep a temporary local buffer for pause and rewind. Playback starts when the first recorded segment is available; startup time depends on the provider. The buffer keeps up to 10 minutes within 256 MiB and is deleted when playback closes or changes channels. Unsupported streams use ordinary playback.".localized
+        return "Compatible live channels keep a temporary local buffer for pause and rewind. Playback starts when the initial buffer is ready; startup time depends on the provider. The buffer keeps up to 20 minutes within 512 MiB and is deleted when playback closes or changes channels. Unsupported streams use ordinary playback.".localized
         #endif
     }
 
