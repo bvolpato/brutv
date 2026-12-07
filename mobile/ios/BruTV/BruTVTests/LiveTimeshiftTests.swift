@@ -589,6 +589,16 @@ extension LiveTimeshiftTests {
         let fullManifest = String(data: try ring.playlist(now: 16), encoding: .utf8)!
         XCTAssertTrue(fullManifest.contains("#EXT-X-START:TIME-OFFSET=-10.0,PRECISE=NO"), fullManifest)
     }
+
+    func testBufferFullNoticeIsHiddenNearLiveAndShownWhenRewoundOrPaused() {
+        var fullSnapshot = LiveTimeshiftSnapshot(duration: 1800, bytes: 1024, notice: LiveTimeshiftRing.bufferFullNotice)
+        XCTAssertNil(fullSnapshot.visibleNotice(isBehindLive: false))
+        XCTAssertEqual(fullSnapshot.visibleNotice(isBehindLive: true), LiveTimeshiftRing.bufferFullNotice)
+
+        fullSnapshot.notice = "Capture resumed after a stream gap; unavailable content was not recorded."
+        XCTAssertEqual(fullSnapshot.visibleNotice(isBehindLive: false), fullSnapshot.notice)
+        XCTAssertEqual(fullSnapshot.visibleNotice(isBehindLive: true), fullSnapshot.notice)
+    }
 }
 
 private final class TestableClock: @unchecked Sendable {

@@ -1469,7 +1469,7 @@ private struct PlayerLiveBufferNoticeView: View {
     @ObservedObject var clock: PlaybackClockModel
 
     var body: some View {
-        if let notice = clock.liveBuffer.notice, !notice.isEmpty {
+        if let notice = clock.liveBuffer.visibleNotice(isBehindLive: clock.shouldShowGoLive) {
             Text(notice.localized)
                 .font(.caption)
                 .foregroundColor(.white.opacity(0.8))
