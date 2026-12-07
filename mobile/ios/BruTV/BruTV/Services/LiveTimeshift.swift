@@ -220,6 +220,16 @@ struct LiveTimeshiftSnapshot: Sendable, Equatable {
     var recordedEnd: Double = 0
     var notice: String?
     var canRewind: Bool { duration > 0 }
+
+    /// Suppresses the routine ring-rollover "buffer is full" notice while watching near-live,
+    /// since expiring old history only matters when paused or rewound.
+    func visibleNotice(isBehindLive: Bool) -> String? {
+        guard let notice, !notice.isEmpty else { return nil }
+        if notice == LiveTimeshiftRing.bufferFullNotice && !isBehindLive {
+            return nil
+        }
+        return notice
+    }
 }
 
 struct LiveTimeshiftCodecFallback {
@@ -251,6 +261,8 @@ struct LiveTimeshiftSeekPolicy {
 /// Files referenced by a previous manifest remain leased for its full HLS retention interval.
 /// The byte budget includes those leases, not only the currently advertised rewind window.
 final class LiveTimeshiftRing {
+    static let bufferFullNotice = "The temporary buffer is full. Older content expires as capture continues."
+
     struct Entry {
         let segment: RecordedHLSSegment
         let name: String
@@ -367,7 +379,7 @@ final class LiveTimeshiftRing {
             activeBytes -= removed.bytes
             activeDuration = max(0, activeDuration - removed.segment.duration)
             retired.append(removed)
-            notice = "The temporary buffer is full. Older content expires as capture continues."
+            notice = Self.bufferFullNotice
         }
         compactEntriesIfNeeded()
         reap(now: now)
