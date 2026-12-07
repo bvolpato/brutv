@@ -261,6 +261,7 @@ final class LiveTimeshiftRing {
 
     let directory: URL
     let limits: LiveTimeshiftLimits
+    let preferredStartOffset: Double?
     private var entryStorage: [Entry] = []
     private var entryHead: Int = 0
     private var retired: [Entry] = []
@@ -284,9 +285,10 @@ final class LiveTimeshiftRing {
         entryStorage[entryHead...]
     }
 
-    init(directory: URL, limits: LiveTimeshiftLimits = LiveTimeshiftLimits()) throws {
+    init(directory: URL, limits: LiveTimeshiftLimits = LiveTimeshiftLimits(), preferredStartOffset: Double? = nil) throws {
         self.directory = directory
         self.limits = limits
+        self.preferredStartOffset = preferredStartOffset
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 
@@ -423,6 +425,10 @@ final class LiveTimeshiftRing {
         lines.append("#EXT-X-TARGETDURATION:\(Int(ceil(targetDuration)))")
         lines.append("#EXT-X-MEDIA-SEQUENCE:\(first.segment.sequence)")
         lines.append("#EXT-X-DISCONTINUITY-SEQUENCE:\(first.segment.discontinuity)")
+        if let preferredStartOffset, preferredStartOffset > 0, duration > 2 {
+            let clamped = min(preferredStartOffset, max(1.0, duration - 1.0))
+            lines.append(String(format: "#EXT-X-START:TIME-OFFSET=-%.1f,PRECISE=NO", clamped))
+        }
         var discontinuity = first.segment.discontinuity
         let leaseHorizon = min(duration, 60.0)
         for index in entryHead..<entryStorage.count {
@@ -796,6 +802,7 @@ actor LiveTimeshiftRecorder {
     private var captureNotice: String?
 
     init(limits: LiveTimeshiftLimits = LiveTimeshiftLimits(), directory: URL? = nil,
+         preferredStartOffset: Double? = nil,
          fetch: (@Sendable (URL, Int) async throws -> (Data, URL))? = nil,
          clock: @escaping @Sendable () -> TimeInterval = { Date.timeIntervalSinceReferenceDate }) throws {
         self.limits = limits
@@ -819,7 +826,7 @@ actor LiveTimeshiftRecorder {
             targetDirectory = Self.temporaryRoot.appendingPathComponent(name, isDirectory: true)
         }
         do {
-            self.ring = try LiveTimeshiftRing(directory: targetDirectory, limits: limits)
+            self.ring = try LiveTimeshiftRing(directory: targetDirectory, limits: limits, preferredStartOffset: preferredStartOffset)
         } catch {
             if let registeredDirectoryName {
                 ActiveTimeshiftRegistry.shared.unregister(registeredDirectoryName)
@@ -1154,9 +1161,9 @@ actor LiveTimeshiftRecorder {
                                                           duration: segment.duration, url: url,
                                                           programDateTime: nil, gap: false)
                         do {
-                            // Keep #EXT-X-TARGETDURATION stable across typical 2-4s provider GOPs
-                            // instead of mutating upward on every minor GOP fluctuation.
-                            try await writeAndPublish(recorded, data: segment.data, target: max(4, ceil(segment.duration)), now: now)
+                            // Keep #EXT-X-TARGETDURATION responsive (~3s) so AVPlayer reloads live.m3u8
+                            // promptly when new 2s segments arrive while still tolerating minor GOP jitter.
+                            try await writeAndPublish(recorded, data: segment.data, target: max(3, ceil(segment.duration)), now: now)
                         } catch {
                             #if canImport(os)
                             relayLog.error("relay buffer rejected a segment: \(String(describing: error), privacy: .public)")

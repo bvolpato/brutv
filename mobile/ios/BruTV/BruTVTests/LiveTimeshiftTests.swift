@@ -573,6 +573,22 @@ extension LiveTimeshiftTests {
         XCTAssertLessThan(Date().timeIntervalSince(started), 0.5)
         await recorder.stop()
     }
+
+    func testPlaylistEmitsClampedStartOffsetWhenPreferredHoldbackIsSet() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ring-start-offset-\(UUID().uuidString)")
+        let ring = try LiveTimeshiftRing(directory: directory, preferredStartOffset: 10.0)
+        defer { ring.stop() }
+        for seq in 0..<3 {
+            try ring.append(segment(Int64(seq), duration: 2), data: Data([1]), target: 3, now: Double(seq * 2))
+        }
+        let shortManifest = String(data: try ring.playlist(now: 6), encoding: .utf8)!
+        XCTAssertTrue(shortManifest.contains("#EXT-X-START:TIME-OFFSET=-5.0,PRECISE=NO"), shortManifest)
+        for seq in 3..<8 {
+            try ring.append(segment(Int64(seq), duration: 2), data: Data([1]), target: 3, now: Double(seq * 2))
+        }
+        let fullManifest = String(data: try ring.playlist(now: 16), encoding: .utf8)!
+        XCTAssertTrue(fullManifest.contains("#EXT-X-START:TIME-OFFSET=-10.0,PRECISE=NO"), fullManifest)
+    }
 }
 
 private final class TestableClock: @unchecked Sendable {
