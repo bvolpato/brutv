@@ -1161,9 +1161,9 @@ actor LiveTimeshiftRecorder {
                                                           duration: segment.duration, url: url,
                                                           programDateTime: nil, gap: false)
                         do {
-                            // Per RFC 8216 §4.3.3.1, EXT-X-TARGETDURATION uses nearest-integer rounding,
-                            // avoiding inflating 2.002s (29.97fps) segments to 3s and slowing playlist polls.
-                            try await writeAndPublish(recorded, data: segment.data, target: max(2, segment.duration.rounded()), now: now)
+                            // Keep #EXT-X-TARGETDURATION stable across typical 2-4s provider GOPs
+                            // instead of mutating upward on every minor GOP fluctuation.
+                            try await writeAndPublish(recorded, data: segment.data, target: max(4, ceil(segment.duration)), now: now)
                         } catch {
                             #if canImport(os)
                             relayLog.error("relay buffer rejected a segment: \(String(describing: error), privacy: .public)")
