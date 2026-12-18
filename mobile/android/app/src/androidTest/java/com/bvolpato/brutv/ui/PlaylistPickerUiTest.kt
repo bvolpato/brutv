@@ -32,8 +32,13 @@ class PlaylistPickerUiTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val folder = File(context.cacheDir, "picker-test-${UUID.randomUUID()}").apply { mkdirs() }
         val application = object : Application() {
+            init {
+                attachBaseContext(context)
+            }
+
             override fun getApplicationContext(): Context = this
             override fun getNoBackupFilesDir(): File = folder
+            override fun getCacheDir(): File = folder
         }
         val viewModel = BruTvViewModel(application)
         val store = ViewModelStore().apply { put("picker", viewModel) }
